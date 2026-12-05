@@ -137,6 +137,10 @@ pub(crate) struct Args {
     /// run is a miss whose JSON holds the pages, for a caller that reads them itself
     #[arg(long, requires = "with_pages")]
     pub(crate) pages_only: bool,
+    /// With --with-pages: also every link of each page with its words, menu and footer included, as `links` (at most 400 a
+    /// page, in the page's order, each address once, no fragment): what a caller that crawls a site decides its next pages from
+    #[arg(long, requires = "with_pages")]
+    pub(crate) with_all_links: bool,
     /// Per-phase timings on stderr
     #[arg(short, long)]
     pub(crate) timing: bool,

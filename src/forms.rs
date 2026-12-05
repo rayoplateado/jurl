@@ -181,6 +181,46 @@ pub(crate) fn search_links(html: &Html, base: &Url) -> Vec<String> {
     found
 }
 
+/// The most links `--with-all-links` gives for one page.
+const MAX_PAGE_LINKS: usize = 400;
+
+/// A link of a page: its address (no fragment) and the words it shows (or its title, or its aria-label), at most 80 characters.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct PageLink {
+    pub(crate) url: String,
+    pub(crate) text: String,
+}
+
+/// Every http(s) link of a page, in its order, each address once (the longer words win), with its words: the menu and the footer
+/// too, which the blocks leave out. For a caller that crawls the site.
+pub(crate) fn page_links(html: &Html, base: &Url) -> Vec<PageLink> {
+    let sel = Selector::parse("a[href]").expect("static selector");
+    let mut found: Vec<PageLink> = Vec::new();
+    for a in html.select(&sel) {
+        let el = a.value();
+        let Some(mut url) = el.attr("href").and_then(|h| base.join(h.trim()).ok()) else { continue };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        url.set_fragment(None);
+        let mut text = words(&a.text().collect::<String>());
+        if text.is_empty() {
+            text = el.attr("title").or_else(|| el.attr("aria-label")).map(words).unwrap_or_default();
+        }
+        let text: String = text.chars().take(80).collect();
+        match found.iter().position(|l| l.url == url.as_str()) {
+            Some(at) => {
+                if text.chars().count() > found[at].text.chars().count() {
+                    found[at].text = text;
+                }
+            }
+            None if found.len() < MAX_PAGE_LINKS => found.push(PageLink { url: url.to_string(), text }),
+            None => {}
+        }
+    }
+    found
+}
+
 /// A word that names a search, in the languages jurl reads.
 fn is_search_word(word: &str) -> bool {
     let w = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
@@ -216,6 +256,23 @@ fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_links_gives_every_link_with_its_words_once_each_menu_included() {
+        let html = Html::parse_document(
+            r##"<nav><a href="/cartelera">Cartelera</a><a href="mailto:a@b.es">mail</a></nav>
+            <a href="/obra/x#top"><img alt="">  </a><a href="/obra/x">Hamlet   de Shakespeare</a><a href="https://otro.example/y" title="Fuera"></a>"##,
+        );
+        let links = page_links(&html, &Url::parse("https://teatro.example/").unwrap());
+        assert_eq!(
+            links,
+            vec![
+                PageLink { url: "https://teatro.example/cartelera".into(), text: "Cartelera".into() },
+                PageLink { url: "https://teatro.example/obra/x".into(), text: "Hamlet de Shakespeare".into() },
+                PageLink { url: "https://otro.example/y".into(), text: "Fuera".into() },
+            ]
+        );
+    }
 
     fn base() -> Url {
         Url::parse("https://gazette.example/buscar/").unwrap()

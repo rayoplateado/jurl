@@ -109,6 +109,7 @@ pub(crate) struct PageData {
     pub(crate) images: Vec<PageImage>,
     pub(crate) forms: Vec<crate::forms::Form>,
     pub(crate) search_links: Vec<String>,
+    pub(crate) links: Vec<crate::forms::PageLink>,
 }
 
 /// A photo of a page, as `pages` lists it: its address and its alt text, what a later `jurl --find WHAT -` looks at.
@@ -244,6 +245,9 @@ impl PagesLog {
             }
             if !p.data.search_links.is_empty() {
                 page["search_links"] = serde_json::to_value(&p.data.search_links)?;
+            }
+            if !p.data.links.is_empty() {
+                page["links"] = serde_json::to_value(&p.data.links)?;
             }
             match &p.data.recipe {
                 Some(Applied::Rows { rows, truncated }) => {
