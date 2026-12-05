@@ -90,8 +90,8 @@ fn has_external_script(lower: &str) -> bool {
     while let Some(open) = rest.find("<script") {
         let tag = &rest[open..];
         let end = tag.find('>').unwrap_or(tag.len());
-        let head = &tag[..end];
-        if head.split_whitespace().any(|part| part.starts_with("src=") || part.starts_with("src ")) {
+        let head: String = tag[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        if head.contains("src=") {
             return true;
         }
         if end == tag.len() {
@@ -296,6 +296,10 @@ mod tests {
         assert_eq!(solver_cannot_pass("text/html", AWS.as_bytes()), Some("external script"));
         assert_eq!(solver_cannot_pass("text/html", SPARSE.as_bytes()), None, "an inline form script is worth trying");
         assert_eq!(solver_cannot_pass("text/html", NORMAL.as_bytes()), None);
+        assert_eq!(
+            solver_cannot_pass("text/html", br#"<html><body><script src = "x.js"></script></body></html>"#),
+            Some("external script")
+        );
     }
 
     #[test]
