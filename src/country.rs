@@ -73,7 +73,7 @@ pub(crate) fn reread_through_proxy(
 ) -> bool {
     let Some(country) = country else { return false };
     has_proxy
-        && matches!(route, Route::Direct | Route::Browser)
+        && matches!(route, Route::Direct | Route::Browser | Route::Impersonate | Route::ImpersonatePreview)
         && page.path() != asked.path()
         && declares_other_country(country, page, run_language)
 }

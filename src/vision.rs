@@ -244,6 +244,7 @@ async fn kept_images<'e>(
     // One HTTP/1 connection per Clef call: multiplexing them all over a single HTTP/2
     // connection measured ~2x slower at the tail.
     let clef_client = Client::builder().http1_only().timeout(Duration::from_secs(10)).build()?;
+    let solver = crate::challenge::Solver::new(cfg.get("JURL_LIGHTPANDA"));
     let retry = fetch::Retry::for_run(
         ctx.args.no_browser_retry,
         ctx.args.timing,
@@ -252,7 +253,8 @@ async fn kept_images<'e>(
         ctx.args.stealth.as_ref(),
         &ctx.args.fallback,
         !ctx.args.with_pages,
-    );
+    )
+    .with_solver(Some(&solver));
     let req = clef_keys.as_ref().map(|keys| LookRequest {
         retry,
         page: ctx.url,

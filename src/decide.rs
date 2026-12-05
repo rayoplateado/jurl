@@ -299,6 +299,10 @@ mod tests {
         assert_eq!(usage.json(&run)["route"], "proxy+render");
         usage.record_route(Served { route: Route::Browser, rendered: false });
         assert_eq!(usage.json(&run)["route"], "browser");
+        usage.record_route(Served { route: Route::Impersonate, rendered: false });
+        assert_eq!(usage.json(&run)["route"], "impersonate");
+        usage.record_route(Served { route: Route::ImpersonatePreview, rendered: false });
+        assert_eq!(usage.json(&run)["route"], "impersonate-preview");
         usage.record_route(Served { route: Route::Direct, rendered: false });
         assert_eq!(usage.json(&run)["route"], "direct");
     }
