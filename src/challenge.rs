@@ -68,6 +68,15 @@ pub(crate) struct Solved {
     pub(crate) cookies: Vec<String>,
 }
 
+/// A harness file that removes itself when the solve ends or is cancelled by the rung's budget.
+struct HarnessFile(PathBuf);
+
+impl Drop for HarnessFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The offline solver. It finds Lightpanda as a render does, and downloads the pinned release once if it is not there.
 pub(crate) struct Solver {
     /// `JURL_LIGHTPANDA`, when the run names one.
@@ -90,15 +99,14 @@ impl Solver {
             }
         };
         let harness = harness_for(page, html);
-        let path = match write_harness(&harness) {
-            Ok(path) => path,
+        let file = match write_harness(&harness) {
+            Ok(path) => HarnessFile(path),
             Err(e) => {
                 note(timing, format!("{page}: the challenge harness could not be written: {e}"));
                 return None;
             }
         };
-        let result = self.run(page, &bin, &path).await;
-        let _ = std::fs::remove_file(&path);
+        let result = self.run(page, &bin, &file.0).await;
         match result {
             Ok(Some(solved)) => {
                 note(

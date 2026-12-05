@@ -530,7 +530,12 @@ mod tests {
         let sidecar = sidecar_at(&side);
         let memo = Memo::default();
         let retry = Retry {
-            rung: Some(crate::impersonate::Rung { impersonate: true, preview: true, solver: None }),
+            rung: Some(crate::impersonate::Rung {
+                impersonate: true,
+                preview: true,
+                solver: None,
+                budget: std::time::Duration::from_secs(4),
+            }),
             ..retry_for(&memo, &PRIVATE, Some(&sidecar))
         };
         let page = fetch::fetch(&format!("{base}/precio"), retry).await.unwrap_or_else(|e| panic!("{e:#}"));

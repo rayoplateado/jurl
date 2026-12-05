@@ -50,6 +50,58 @@ const MARKERS: &[(&str, &str)] = &[
     ("please wait while we verify your browser", "browser check"),
 ];
 
+/// Challenge types the offline solver cannot pass: the browser checks of systems whose scripts need the real browser
+/// (a managed challenge, a CAPTCHA, a fingerprinting bundle), not the small form-and-cookie scripts the solver runs.
+const HARD_CHALLENGES: &[&str] = &[
+    "Cloudflare challenge",
+    "Cloudflare block",
+    "Akamai challenge",
+    "Akamai block",
+    "DataDome challenge",
+    "PerimeterX challenge",
+    "Kasada challenge",
+    "Imperva challenge",
+    "Vercel challenge",
+];
+
+/// Why the offline solver should not be asked about a challenge page: a challenge type it cannot pass, or a page that
+/// loads an external script (the harness removes those, as sharp-search does). None when the solver may try. The caller
+/// asks this only after the reply is known to be a challenge; an ordinary page with an external script is not one.
+pub(crate) fn solver_cannot_pass(content_type: &str, body: &[u8]) -> Option<&'static str> {
+    if !is_html(content_type, body) {
+        return None;
+    }
+    let text = scan_text(body);
+    if let Some(name) = marker(content_type, body)
+        && HARD_CHALLENGES.contains(&name)
+    {
+        return Some(name);
+    }
+    if has_external_script(&text) {
+        return Some("external script");
+    }
+    None
+}
+
+/// Whether the lower-cased HTML has a `<script src=…>` tag. The solver's harness drops those, so a challenge that needs
+/// one cannot be solved offline.
+fn has_external_script(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(open) = rest.find("<script") {
+        let tag = &rest[open..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        let head = &tag[..end];
+        if head.split_whitespace().any(|part| part.starts_with("src=") || part.starts_with("src ")) {
+            return true;
+        }
+        if end == tag.len() {
+            return false;
+        }
+        rest = &tag[end + 1..];
+    }
+    false
+}
+
 /// The challenge system `body` carries a marker of, when it is an HTML page.
 pub(crate) fn marker(content_type: &str, body: &[u8]) -> Option<&'static str> {
     if !is_html(content_type, body) {
@@ -233,6 +285,17 @@ mod tests {
             assert_eq!(detect(code(200), "text/html", html.as_bytes()), Some(name), "a 200 challenge is not the page");
             assert!(!looks_real(code(200), "text/html", html.as_bytes()), "{name} is not content");
         }
+    }
+
+    #[test]
+    fn challenges_the_offline_solver_cannot_pass_are_named() {
+        assert_eq!(solver_cannot_pass("text/html", CLOUDFLARE.as_bytes()), Some("Cloudflare challenge"));
+        assert_eq!(solver_cannot_pass("text/html", AKAMAI.as_bytes()), Some("Akamai challenge"));
+        assert_eq!(solver_cannot_pass("text/html", DATADOME.as_bytes()), Some("DataDome challenge"));
+        assert_eq!(solver_cannot_pass("text/html", ANUBIS.as_bytes()), Some("external script"));
+        assert_eq!(solver_cannot_pass("text/html", AWS.as_bytes()), Some("external script"));
+        assert_eq!(solver_cannot_pass("text/html", SPARSE.as_bytes()), None, "an inline form script is worth trying");
+        assert_eq!(solver_cannot_pass("text/html", NORMAL.as_bytes()), None);
     }
 
     #[test]

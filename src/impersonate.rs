@@ -14,7 +14,7 @@
 //! resolver), so a redirect to localhost or a LAN address is refused as it is on the other rungs. The solver's replay is a
 //! request of this module too.
 
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{StatusCode, cookie::CookieStore};
@@ -34,35 +34,47 @@ const PREVIEW_AGENTS: &[&str] = &[
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_1) AppleWebKit/601.2.4 (KHTML, like Gecko) Version/9.0.1 Safari/601.2.4 facebookexternalhit/1.1 Facebot Twitterbot/1.0",
 ];
 
-/// The two rungs' settings for a run, and the offline solver when the run has one.
+/// The 4a+4b budget a run gets when `JURL_RUNG_IMPERSONATE_BUDGET_MS` says nothing else.
+const DEFAULT_BUDGET_MS: u64 = 4_000;
+
+/// The two rungs' settings for a run, the offline solver when the run has one, and the time both rungs may take together.
 #[derive(Clone, Copy)]
 pub(crate) struct Rung<'a> {
     pub(crate) impersonate: bool,
     pub(crate) preview: bool,
     pub(crate) solver: Option<&'a Solver>,
+    pub(crate) budget: Duration,
 }
 
 impl<'a> Rung<'a> {
-    /// The rungs a run is set up with: both on unless `JURL_RUNG_IMPERSONATE` or `JURL_RUNG_IMPERSONATE_PREVIEW` is `0`.
+    /// The rungs a run is set up with: both on unless `JURL_RUNG_IMPERSONATE` or `JURL_RUNG_IMPERSONATE_PREVIEW` is `0`;
+    /// together they get `JURL_RUNG_IMPERSONATE_BUDGET_MS` milliseconds (4000 when unset or invalid).
     pub(crate) fn for_run(solver: Option<&'a Solver>) -> Self {
         let env = |name: &str| std::env::var(name).ok();
         Rung {
             impersonate: rung_on(env("JURL_RUNG_IMPERSONATE").as_deref()),
             preview: rung_on(env("JURL_RUNG_IMPERSONATE_PREVIEW").as_deref()),
             solver,
+            budget: Duration::from_millis(budget_ms(env("JURL_RUNG_IMPERSONATE_BUDGET_MS").as_deref())),
         }
     }
 
     /// Both rungs off, for a test or a read that has none.
     #[cfg(test)]
     pub(crate) const fn off() -> Self {
-        Rung { impersonate: false, preview: false, solver: None }
+        Rung { impersonate: false, preview: false, solver: None, budget: Duration::from_millis(DEFAULT_BUDGET_MS) }
     }
 }
 
 /// Whether a rung's switch leaves it on: only the exact value `0` turns it off, as `JURL_PUBLIC_ONLY=1` turns a setting on.
 pub(crate) fn rung_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| v.trim() == "0")
+}
+
+/// The budget for both rungs, in milliseconds: a positive integer from the setting, or the 4000 ms default. A missing,
+/// empty, non-numeric or zero value is the default.
+pub(crate) fn budget_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0).unwrap_or(DEFAULT_BUDGET_MS)
 }
 
 /// What one request of a rung gave, before the page is judged.
@@ -97,6 +109,20 @@ pub(crate) async fn read(url: &str, max: usize, retry: Retry<'_>) -> Result<Opti
     if !rung.impersonate && !rung.preview {
         return Ok(None);
     }
+    let budget = rung.budget;
+    match tokio::time::timeout(budget, read_within(url, max, retry, rung)).await {
+        Ok(result) => result,
+        Err(_) => {
+            if retry.timing {
+                eprintln!("jurl: {url}: the impersonate rungs used their {} ms budget", budget.as_millis());
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// [`read`] without the budget wrapper: rung 4a, then 4b when 4a did not find real content.
+async fn read_within(url: &str, max: usize, retry: Retry<'_>, rung: Rung<'_>) -> Result<Option<Page>> {
     let page_url = Url::parse(url).with_context(|| format!("{url} is not a URL"))?;
 
     // Rung A. A page it really found ends the ladder; a sparse page is kept for rung B to beat.
@@ -178,6 +204,12 @@ async fn judge(
         || (block::is_challenge(&sent.content_type, &sent.body)
             && (challenge::likely(sent.status) || fetch::gave_page(sent.status)));
     if challenge_page {
+        if let Some(why) = block::solver_cannot_pass(&sent.content_type, &sent.body) {
+            if retry.timing {
+                eprintln!("jurl: {page_url}: the challenge ({why}) cannot be solved offline; skipping the solver");
+            }
+            return Ok(Attempt::Failed);
+        }
         if let Some(solver) = rung.solver {
             let rounds = if agent.is_some() { 1 } else { 2 };
             if let Some(attempt) = solve_and_replay(page_url, max, retry, solver, agent, sent, rounds).await? {
@@ -418,11 +450,21 @@ mod tests {
         reply("403 Forbidden", "Content-Type: text/html\r\n", b"<html><body>denied</body></html>")
     }
 
-    fn challenge_page() -> Vec<u8> {
+    /// A challenge type the offline solver cannot pass (an external script and a Cloudflare marker).
+    fn cloudflare_page() -> Vec<u8> {
         reply(
             "200 OK",
             "Content-Type: text/html; charset=utf-8\r\n",
             br#"<html><head><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/x.js"></script></head><body><script>location.reload()</script></body></html>"#,
+        )
+    }
+
+    /// A sparse inline challenge the solver may try.
+    fn inline_challenge_page() -> Vec<u8> {
+        reply(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            br#"<html><body><script>location.href = "/solved"</script></body></html>"#,
         )
     }
 
@@ -448,6 +490,16 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_is_a_positive_integer_or_four_seconds() {
+        assert_eq!(budget_ms(None), 4_000);
+        assert_eq!(budget_ms(Some("")), 4_000);
+        assert_eq!(budget_ms(Some("0")), 4_000);
+        assert_eq!(budget_ms(Some("lots")), 4_000);
+        assert_eq!(budget_ms(Some(" 2500 ")), 2_500);
+        assert_eq!(budget_ms(Some("4000")), 4_000);
+    }
+
+    #[test]
     fn only_zero_turns_a_rung_off() {
         assert!(rung_on(None));
         assert!(rung_on(Some("1")));
@@ -462,7 +514,10 @@ mod tests {
             Some(if head.contains("Safari/") && !head.contains("Chrome/") { real_page() } else { refused() })
         });
         let memo = Memo::default();
-        let retry = retry_with(&memo, Some(Rung { impersonate: true, preview: true, solver: None }));
+        let retry = retry_with(
+            &memo,
+            Some(Rung { impersonate: true, preview: true, solver: None, budget: Duration::from_secs(4) }),
+        );
         let page = fetch::fetch(&format!("{base}/page"), retry).await.expect("the page");
         assert_eq!(page.route, Route::Impersonate);
         assert_eq!(served.count(), 3, "plain, browser, Safari");
@@ -475,7 +530,10 @@ mod tests {
         let (base, served) =
             serve_routed(|head| Some(if head.contains("Slackbot-LinkExpanding") { real_page() } else { refused() }));
         let memo = Memo::default();
-        let retry = retry_with(&memo, Some(Rung { impersonate: true, preview: true, solver: None }));
+        let retry = retry_with(
+            &memo,
+            Some(Rung { impersonate: true, preview: true, solver: None, budget: Duration::from_secs(4) }),
+        );
         let page = fetch::fetch(&format!("{base}/page"), retry).await.expect("the page");
         assert_eq!(page.route, Route::ImpersonatePreview);
         assert_eq!(served.count(), 4, "plain, browser, Safari, Slack");
@@ -493,7 +551,10 @@ mod tests {
         assert_eq!(served.count(), 2, "plain and browser only");
         // A off, B on: B still makes the Safari read and then the previews.
         let memo = Memo::default();
-        let preview = retry_with(&memo, Some(Rung { impersonate: false, preview: true, solver: None }));
+        let preview = retry_with(
+            &memo,
+            Some(Rung { impersonate: false, preview: true, solver: None, budget: Duration::from_secs(4) }),
+        );
         let page = fetch::fetch(&format!("{base}/page"), preview).await.expect("the page");
         assert_eq!(page.route, Route::ImpersonatePreview);
         assert_eq!(served.count(), 6, "plain, browser, Safari, Slack (then another run's plain and browser)");
@@ -501,9 +562,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_that_is_a_challenge_is_not_a_success() {
-        let (base, _) = serve_routed(|_| Some(challenge_page()));
+        let (base, _) = serve_routed(|_| Some(cloudflare_page()));
         let memo = Memo::default();
-        let retry = retry_with(&memo, Some(Rung { impersonate: true, preview: true, solver: None }));
+        let retry = retry_with(
+            &memo,
+            Some(Rung { impersonate: true, preview: true, solver: None, budget: Duration::from_secs(4) }),
+        );
         let err = fetch::fetch(&format!("{base}/page"), retry).await.err().expect("not a page");
         assert!(format!("{err:#}").contains("bot-check"), "{err:#}");
     }
@@ -524,13 +588,69 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_hard_challenge_skips_the_solver() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, _) = serve_routed(|head| {
+            Some(if head.contains("Safari/") && !head.contains("Chrome/") { cloudflare_page() } else { refused() })
+        });
+        let dir = std::env::temp_dir().join(format!("jurl-fast-fail-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let marker = dir.join("solver-ran");
+        let bin = dir.join("lightpanda");
+        std::fs::write(&bin, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("a fake browser");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("runnable");
+        let solver = Solver::new(Some(bin.to_string_lossy().into_owned()));
+        let memo = Memo::default();
+        let retry = retry_with(
+            &memo,
+            Some(Rung { impersonate: true, preview: false, solver: Some(&solver), budget: Duration::from_secs(4) }),
+        );
+        let started = std::time::Instant::now();
+        let err = fetch::fetch(&format!("{base}/page"), retry).await.err().expect("refused");
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+        assert!(!marker.exists(), "the solver ran for a challenge it cannot pass");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_budget_stops_a_slow_solver() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, _) = serve_routed(|head| {
+            Some(if head.contains("Safari/") && !head.contains("Chrome/") {
+                inline_challenge_page()
+            } else {
+                refused()
+            })
+        });
+        let dir = std::env::temp_dir().join(format!("jurl-budget-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let bin = dir.join("lightpanda");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 2\n").expect("a fake browser");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("runnable");
+        let solver = Solver::new(Some(bin.to_string_lossy().into_owned()));
+        let memo = Memo::default();
+        let retry = retry_with(
+            &memo,
+            Some(Rung { impersonate: true, preview: false, solver: Some(&solver), budget: Duration::from_millis(100) }),
+        );
+        let started = std::time::Instant::now();
+        let err = fetch::fetch(&format!("{base}/page"), retry).await.err().expect("refused");
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_solved_challenge_is_replayed_and_read() {
         use std::os::unix::fs::PermissionsExt;
         let (base, served) = serve_routed(|head| {
             Some(if head.contains("GET /solved") {
                 real_page()
             } else if head.contains("Safari/") && !head.contains("Chrome/") {
-                challenge_page()
+                inline_challenge_page()
             } else {
                 refused()
             })
@@ -545,7 +665,10 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("runnable");
         let solver = Solver::new(Some(bin.to_string_lossy().into_owned()));
         let memo = Memo::default();
-        let retry = retry_with(&memo, Some(Rung { impersonate: true, preview: false, solver: Some(&solver) }));
+        let retry = retry_with(
+            &memo,
+            Some(Rung { impersonate: true, preview: false, solver: Some(&solver), budget: Duration::from_secs(4) }),
+        );
         let page = fetch::fetch(&format!("{base}/page"), retry).await.expect("the page");
         assert_eq!(page.route, Route::Impersonate);
         assert!(page.body.contains("real content"));
