@@ -627,6 +627,9 @@ async fn load_page(
             let html = scraper::Html::parse_document(&page.body);
             data.forms = forms::search_forms(&html, &page.url);
             data.search_links = forms::search_links(&html, &page.url);
+            if args.with_all_links {
+                data.links = forms::page_links(&html, &page.url);
+            }
         }
         if let Some(own) = own.as_ref().filter(|_| args.with_sources || args.recipe.is_some()) {
             if args.with_sources {
