@@ -1071,6 +1071,7 @@ impl Search {
         let mut site = Site::new(start);
         let asked = crate::fetch::accept_language().map(|value| langtag::run_languages(&value)).unwrap_or_default();
         site.market = RunMarket { country: args.country.clone(), languages: asked.clone() };
+        let solver = crate::challenge::Solver::new(cfg.get("JURL_LIGHTPANDA"));
         let retry = Retry::for_run(
             args.no_browser_retry,
             args.timing,
@@ -1079,7 +1080,8 @@ impl Search {
             args.stealth.as_ref(),
             &args.fallback,
             !args.with_pages,
-        );
+        )
+        .with_solver(Some(&solver));
 
         let (loaded, index) = tokio::join!(load_start(args, cfg, start, t), site_index(start, retry));
         let (url, ex, served) = loaded?;
@@ -1225,6 +1227,7 @@ impl Search {
         // The leads that can be picked this step are the best few, each checked against its own host's robots.txt
         // first. A lead the rules drop brings the next one up, which may be on a host not read yet: so this goes round
         // until the best few are all read and checked. Leads further down wait in the list.
+        let solver = crate::challenge::Solver::new(None);
         let mut read = 0;
         loop {
             self.leads.retain(|l| self.robots.allows(&l.url));
@@ -1241,7 +1244,8 @@ impl Search {
                         ctx.args.stealth.as_ref(),
                         &ctx.args.fallback,
                         !ctx.args.with_pages,
-                    ),
+                    )
+                    .with_solver(Some(&solver)),
                 )
                 .await;
             if n == 0 {
@@ -1576,6 +1580,7 @@ const SECOND_PASS: usize = 3;
 /// The second pass (see [`run`]): the site's own search results that are not read yet become leads, scored by Jev like the
 /// others, and the search may open [`SECOND_PASS`] more pages. Returns whether there were any such leads.
 async fn second_pass(args: &Args, start: &Url, search: &mut Search, site_ctx: &Ctx<'_>) -> Result<bool> {
+    let solver = crate::challenge::Solver::new(None);
     let retry = crate::fetch::Retry::for_run(
         args.no_browser_retry,
         args.timing,
@@ -1584,7 +1589,8 @@ async fn second_pass(args: &Args, start: &Url, search: &mut Search, site_ctx: &C
         args.stealth.as_ref(),
         &args.fallback,
         !args.with_pages,
-    );
+    )
+    .with_solver(Some(&solver));
     let question = args.ask.as_deref().unwrap_or_default();
     let mut results = crate::site_search::candidates(start, question, true, retry).await;
     results.retain(|l| !search.visited.contains(&links::key(&l.url)));
@@ -1861,6 +1867,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         assert!(small_text(&robots_of(&base), off).await.is_some());
         assert_eq!(served.kinds(), [Kind::Plain]);
@@ -2526,6 +2533,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let links = site_files(&start, &Site::new(&start), None, retry).await.links;
         let paths: Vec<&str> = links.iter().map(|l| l.url.path()).collect();

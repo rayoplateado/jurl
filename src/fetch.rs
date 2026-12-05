@@ -20,6 +20,7 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::{
+    block,
     fallback::{self, Fallback},
     meter::Meter,
     reach::{self, NotPublic, Reach},
@@ -60,13 +61,15 @@ impl Page {
     }
 }
 
-/// The rung of the read ladder a page was read on (see docs/reference.md): the plain client, the browser client's retry, the fallback
-/// proxy, or the stealth sidecar. The usage's `route` names it.
+/// The rung of the read ladder a page was read on (see docs/reference.md): the plain client, the browser client's retry, the
+/// Safari-impersonated rungs, the fallback proxy, or the stealth sidecar. The usage's `route` names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Route {
     #[default]
     Direct,
     Browser,
+    Impersonate,
+    ImpersonatePreview,
     Proxy,
     Stealth,
 }
@@ -76,17 +79,21 @@ impl Route {
     pub(crate) fn from_name(name: &str) -> Self {
         match name {
             "browser" => Route::Browser,
+            "impersonate" => Route::Impersonate,
+            "impersonate-preview" => Route::ImpersonatePreview,
             "proxy" => Route::Proxy,
             "stealth" => Route::Stealth,
             _ => Route::Direct,
         }
     }
 
-    /// The route's name in the usage: `direct`, `browser`, `proxy` or `stealth`.
+    /// The route's name in the usage: `direct`, `browser`, `impersonate`, `impersonate-preview`, `proxy` or `stealth`.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Route::Direct => "direct",
             Route::Browser => "browser",
+            Route::Impersonate => "impersonate",
+            Route::ImpersonatePreview => "impersonate-preview",
             Route::Proxy => "proxy",
             Route::Stealth => "stealth",
         }
@@ -222,12 +229,14 @@ pub(crate) struct Retry<'a> {
     /// without what a `--with-pages` run lists of it: the address each card links to, its photo, and the things its JSON-LD
     /// holds (a listing of 69 homes became 12 lines of text with no link). Such a run asks for the HTML.
     pub(crate) markdown: bool,
+    /// The impersonate rungs' settings (see `impersonate.rs`), when the run has them.
+    pub(crate) rung: Option<crate::impersonate::Rung<'a>>,
 }
 
 static MEMO: LazyLock<Memo> = LazyLock::new(Memo::default);
 
 /// The `Accept` of a page's GET: markdown first, or HTML and no markdown (see `Retry::markdown`).
-fn page_accept(markdown: bool) -> &'static str {
+pub(crate) fn page_accept(markdown: bool) -> &'static str {
     if markdown { "text/markdown, text/html;q=0.9, */*;q=0.5" } else { "text/html, application/xhtml+xml, */*;q=0.5" }
 }
 
@@ -253,7 +262,14 @@ impl<'a> Retry<'a> {
             stealth,
             fallback,
             markdown,
+            rung: Some(crate::impersonate::Rung::for_run(None)),
         }
+    }
+
+    /// The run's impersonate rungs, with `solver` for their offline challenge solving.
+    pub(crate) fn with_solver(mut self, solver: Option<&'a crate::challenge::Solver>) -> Self {
+        self.rung = Some(crate::impersonate::Rung::for_run(solver));
+        self
     }
 }
 
@@ -289,7 +305,8 @@ pub(crate) fn host_key(url: &Url) -> Option<String> {
 /// browser client, whose TLS and HTTP/2 fingerprint some bot protection accepts where it refuses the normal client. A host
 /// that a retry showed needs the browser client is asked there first, for STICKY_TTL. Nothing else is retried. A page that a host
 /// refuses with 202, 401, 403 or 429, or resets the stream of, is read again through the fallback proxy, when the run has one
-/// (rung 3), and a page still refused that way is last asked of the stealth sidecar, when the run has one (see `refused_page`).
+/// (rung 3); then with Safari's fingerprint and the offline challenge solver (rungs 4a and 4b, see `impersonate.rs`); and last
+/// the stealth sidecar, when the run has one (see `refused_page`).
 /// The start URL's `www.` alternate is `start_with_alternate`'s, not this function's.
 pub(crate) async fn fetch(url: &str, retry: Retry<'_>) -> Result<Page> {
     fetch_capped(url, PAGE_MAX, retry, Instant::now()).await
@@ -386,7 +403,7 @@ fn retried(status: StatusCode, retry_after: bool) -> bool {
 /// Whether a reply with `status` gave what a GET asked for: a 2xx other than 202 Accepted. A 202 means the request was accepted
 /// for processing, which is not complete (RFC 9110 §15.3.3), so a GET answered 202 has not been served. It is a refusal, and
 /// climbs the ladder as a 403 does.
-fn gave_page(status: StatusCode) -> bool {
+pub(crate) fn gave_page(status: StatusCode) -> bool {
     status.is_success() && status != StatusCode::ACCEPTED
 }
 
@@ -453,8 +470,8 @@ async fn fetch_capped(url: &str, max: usize, retry: Retry<'_>, now: Instant) -> 
 /// What a page that a host refused is answered with, once the direct clients (and the browser client's retry, where it
 /// applies) have refused it. A direct refusal with 202, 401, 403 or 429, or a reset of the stream, puts the page's host on the
 /// fallback proxy, and the page is read again through it (rung 3): that is the host's switch, said on stderr under `-t`. A refusal
-/// through the proxy, or one that does not switch a host, goes to the sidecar (rung 5) and else stands as the error (see
-/// `sidecar_or_error`).
+/// through the proxy, or one that does not switch a host, goes to the impersonate rungs (4a and 4b) and then the sidecar
+/// (rung 5), and else stands as the error (see `sidecar_or_error`).
 async fn refused_page(url: &str, refused: Refusal, via: Option<&str>, max: usize, retry: Retry<'_>) -> Result<Page> {
     if let Some(target) = Url::parse(url).ok().filter(|_| retry.fallback.has_proxy())
         && !refused.via_proxy
@@ -468,6 +485,13 @@ async fn refused_page(url: &str, refused: Refusal, via: Option<&str>, max: usize
                 sidecar_or_error(url, again, via, max, retry).await
             }
         };
+    }
+    // Rungs A and B, just before the stealth browser. A read through the proxy is the proxy's answer (as it is for the
+    // browser retry), so they are not tried for one: they would go direct.
+    if !refused.via_proxy
+        && let Some(page) = crate::impersonate::read(url, max, retry).await?
+    {
+        return Ok(page);
     }
     let via = if refused.via_proxy { Some(VIA_PROXY) } else { via };
     sidecar_or_error(url, refused, via, max, retry).await
@@ -517,7 +541,10 @@ pub(crate) async fn refused_render(
     retry: Retry<'_>,
 ) -> Result<Page> {
     let via_proxy = retry.fallback.uses(url);
-    let refused = Refusal { cause: Cause::Status(status), retry_after, via_proxy };
+    let refused = Refusal { cause: Cause::Status(status), retry_after, via_proxy, blocked: false };
+    // The impersonate rungs are fetch rungs: a page that was rendered already is answered by the proxy or the sidecar, as
+    // it always was.
+    let retry = Retry { rung: None, ..retry };
     refused_page(url.as_str(), refused, Some(VIA_RENDER), PAGE_MAX, retry).await
 }
 
@@ -637,42 +664,54 @@ enum Cause {
     Reset(h2::Reason),
 }
 
-/// A request that was refused, or that got no reply: its cause, its Retry-After when it has one (in either form, as text), and
-/// whether the request went through the fallback proxy.
+/// A request that was refused, or that got no reply: its cause, its Retry-After when it has one (in either form, as text),
+/// whether the request went through the fallback proxy, and whether the reply is a block or challenge page (see `block`).
 struct Refusal {
     cause: Cause,
     retry_after: Option<String>,
     via_proxy: bool,
+    blocked: bool,
 }
 
 impl Refusal {
     /// The refusal of a stream the server reset.
     fn reset(reset: &ServerReset) -> Self {
-        Refusal { cause: Cause::Reset(reset.reason), retry_after: None, via_proxy: reset.via_proxy }
+        Refusal { cause: Cause::Reset(reset.reason), retry_after: None, via_proxy: reset.via_proxy, blocked: false }
     }
 
-    /// Whether a browser's fingerprint is asked for this refusal (see [`retried`]). A reset is, as a 403 is.
+    /// A reply whose body is a block or challenge page, whatever its status (see `block::detect`).
+    fn blocked(status: StatusCode, retry_after: Option<String>, via_proxy: bool) -> Self {
+        Refusal { cause: Cause::Status(status), retry_after, via_proxy, blocked: true }
+    }
+
+    /// Whether a browser's fingerprint is asked for this refusal (see [`retried`]). A reset is, as a 403 is, and so is a
+    /// challenge page that answered 200.
     fn retried(&self) -> bool {
-        match self.cause {
-            Cause::Status(status) => retried(status, self.retry_after.is_some()),
-            Cause::Reset(_) => true,
-        }
+        self.blocked
+            || match self.cause {
+                Cause::Status(status) => retried(status, self.retry_after.is_some()),
+                Cause::Reset(_) => true,
+            }
     }
 
-    /// Whether this refusal puts its host on the fallback proxy (see `fallback::refused_enough`). A reset does, as a 403 does.
+    /// Whether this refusal puts its host on the fallback proxy (see `fallback::refused_enough`). A reset does, as a 403 does,
+    /// and so does a challenge page.
     fn switches_host(&self) -> bool {
-        match self.cause {
-            Cause::Status(status) => fallback::refused_enough(status),
-            Cause::Reset(_) => true,
-        }
+        self.blocked
+            || match self.cause {
+                Cause::Status(status) => fallback::refused_enough(status),
+                Cause::Reset(_) => true,
+            }
     }
 
-    /// Whether the stealth sidecar is asked for this refusal (see `stealth::asked_for`). A reset is, as a 403 is.
+    /// Whether the stealth sidecar is asked for this refusal (see `stealth::asked_for`). A reset does, as a 403 does, and so
+    /// does a challenge page: the sidecar is the rung that can hand a CAPTCHA to a person.
     fn asked_of_sidecar(&self) -> bool {
-        match self.cause {
-            Cause::Status(status) => stealth::asked_for(status),
-            Cause::Reset(_) => true,
-        }
+        self.blocked
+            || match self.cause {
+                Cause::Status(status) => stealth::asked_for(status),
+                Cause::Reset(_) => true,
+            }
     }
 
     /// The error for this refusal. `via` says which client refused, when the error should say.
@@ -680,6 +719,10 @@ impl Refusal {
         let mut notes: Vec<String> = via.map(String::from).into_iter().collect();
         if let Some(r) = &self.retry_after {
             notes.push(if r.is_empty() { "retry after".to_string() } else { format!("retry after {r}") });
+        }
+        if self.blocked {
+            let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
+            return anyhow!("{url} served a bot-check page, not its content{notes}");
         }
         match self.cause {
             Cause::Status(status) if notes.is_empty() => anyhow!("{url} returned HTTP {status}"),
@@ -779,10 +822,10 @@ async fn get(client: &Client, url: &str, max: usize, retry: Retry<'_>) -> Result
         },
     };
     let status = res.status();
+    let retry_after = res.headers().get(header::RETRY_AFTER).map(retry_after_text);
     if !gave_page(status) {
         crate::decide::USAGE.plain_refusals.fetch_add(1, Relaxed);
-        let retry_after = res.headers().get(header::RETRY_AFTER).map(retry_after_text);
-        return Ok(Reply::Refused(Refusal { cause: Cause::Status(status), retry_after, via_proxy }));
+        return Ok(Reply::Refused(Refusal { cause: Cause::Status(status), retry_after, via_proxy, blocked: false }));
     }
     let final_url = res.url().clone();
     let ct = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -792,6 +835,11 @@ async fn get(client: &Client, url: &str, max: usize, retry: Retry<'_>) -> Result
         bail!("{url}: page larger than {}", size_label(max));
     };
     retry.fallback.count(via_proxy, bytes.len());
+    // A challenge page is a refusal, not the page, even when the status says 200: the rungs after this one are what read it.
+    if block::detect(status, &ct, &bytes).is_some() {
+        crate::decide::USAGE.plain_refusals.fetch_add(1, Relaxed);
+        return Ok(Reply::Refused(Refusal::blocked(status, retry_after, via_proxy)));
+    }
     let mut page = to_page(final_url, status, &ct, &bytes);
     page.route = if via_proxy { Route::Proxy } else { Route::Direct };
     // The body is read as its markdown, but the page a person reads is the HTML page it is the alternate of.
@@ -823,9 +871,14 @@ async fn browser_send(url: &str, retry: Retry<'_>) -> Result<wreq::Response> {
 /// The browser client's reply to `url`: the page, or the refusal. A reply that cannot be read is an error.
 async fn browser_reply(res: wreq::Response, url: &str, max: usize, retry: Retry<'_>) -> Result<Reply> {
     let status = res.status();
+    let retry_after = res.headers().get(wreq::header::RETRY_AFTER).map(retry_after_text);
     if !gave_page(status) {
-        let retry_after = res.headers().get(wreq::header::RETRY_AFTER).map(retry_after_text);
-        return Ok(Reply::Refused(Refusal { cause: Cause::Status(status), retry_after, via_proxy: false }));
+        return Ok(Reply::Refused(Refusal {
+            cause: Cause::Status(status),
+            retry_after,
+            via_proxy: false,
+            blocked: false,
+        }));
     }
     let final_url = Url::parse(&res.uri().to_string()).with_context(|| format!("the address {url} ended at"))?;
     let ct =
@@ -834,6 +887,9 @@ async fn browser_reply(res: wreq::Response, url: &str, max: usize, retry: Retry<
         bail!("{url}: page larger than {}", size_label(max));
     };
     retry.fallback.count(false, bytes.len());
+    if block::detect(status, &ct, &bytes).is_some() {
+        return Ok(Reply::Refused(Refusal::blocked(status, retry_after, false)));
+    }
     Ok(Reply::Page { status, page: to_page(final_url, status, &ct, &bytes) })
 }
 
@@ -1111,6 +1167,7 @@ pub(crate) async fn image_bytes(page: &Url, url: &Url, retry: Retry<'_>, max: us
         cause: Cause::Status(res.status()),
         retry_after: res.headers().get(header::RETRY_AFTER).map(retry_after_text),
         via_proxy,
+        blocked: false,
     };
     let asked_again = matches!(
         refused.cause,
@@ -1139,7 +1196,7 @@ pub(crate) async fn image_bytes(page: &Url, url: &Url, retry: Retry<'_>, max: us
 async fn browser_image(res: wreq::Response, url: &Url, max: usize, via: &str, retry: Retry<'_>) -> Result<Vec<u8>> {
     if !res.status().is_success() {
         let retry_after = res.headers().get(wreq::header::RETRY_AFTER).map(retry_after_text);
-        let refused = Refusal { cause: Cause::Status(res.status()), retry_after, via_proxy: false };
+        let refused = Refusal { cause: Cause::Status(res.status()), retry_after, via_proxy: false, blocked: false };
         return Err(ImageRefused(refused.error(url.as_str(), Some(via)).to_string()).into());
     }
     let bytes = read_stream_capped(res.content_length(), res.bytes_stream(), max)
@@ -1166,7 +1223,7 @@ pub(crate) async fn render_allowed(url: &Url, reach: &Reach, public_only: bool, 
 
 /// The page a body makes: its text as its Content-Type's charset says, and whether it is markdown. A feed (RSS, Atom) is
 /// read as the page of its entries (see `feeds`).
-fn to_page(url: Url, status: StatusCode, content_type: &str, bytes: &[u8]) -> Page {
+pub(crate) fn to_page(url: Url, status: StatusCode, content_type: &str, bytes: &[u8]) -> Page {
     let mut page = page_of(url, content_type, bytes);
     page.status = status.as_u16();
     page.content_type = content_type.to_string();
@@ -1201,7 +1258,7 @@ pub async fn read_capped(res: &mut Response, max: usize) -> Result<Option<Vec<u8
 }
 
 /// `read_capped` for a reply from the browser client, whose body comes as a stream of chunks.
-async fn read_stream_capped<B: AsRef<[u8]>>(
+pub(crate) async fn read_stream_capped<B: AsRef<[u8]>>(
     declared: Option<u64>,
     body: impl Stream<Item = wreq::Result<B>>,
     max: usize,
@@ -1308,7 +1365,7 @@ fn language_headers_of(language: Option<String>) -> header::HeaderMap {
 
 /// The same for the browser client. With none named it adds no line of its own: its emulation profile keeps Chrome's
 /// `en-US,en;q=0.9`, as it always has (see [`BROWSER`]).
-fn browser_language_headers() -> wreq::header::HeaderMap {
+pub(crate) fn browser_language_headers() -> wreq::header::HeaderMap {
     browser_language_headers_of(accept_language())
 }
 
@@ -1991,6 +2048,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let err = fetch_capped(&url, PAGE_MAX, retry, now).await.err().expect("refused");
         assert!(format!("{err:#}").ends_with("returned HTTP 403 Forbidden"), "{err:#}");
@@ -2105,6 +2163,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         assert_eq!(fetch_small(&file_at(&base, "/robots.txt"), PAGE_MAX, WAIT, off, now).await, None);
         assert_eq!(served.kinds(), [Kind::Plain]);
@@ -2321,6 +2380,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         for url in ["http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/", "http://[::ffff:127.0.0.2]/"] {
             let err = fetch_capped(url, PAGE_MAX, retry, Instant::now()).await.err().expect("refused");
@@ -2349,6 +2409,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let page = fetch_capped(&format!("{base}/page"), PAGE_MAX, retry, Instant::now())
             .await
@@ -2372,7 +2433,8 @@ mod tests {
         let url = format!("{base}/homes");
         let page = fetch(&url, retry_off()).await.unwrap_or_else(|e| panic!("{e:#}"));
         assert!(page.is_markdown);
-        let page = fetch(&url, Retry { markdown: false, ..retry_off() }).await.unwrap_or_else(|e| panic!("{e:#}"));
+        let page =
+            fetch(&url, Retry { markdown: false, rung: None, ..retry_off() }).await.unwrap_or_else(|e| panic!("{e:#}"));
         assert!(!page.is_markdown);
         let accept = served.heads().remove(1).to_ascii_lowercase();
         let accept = accept.lines().find(|l| l.starts_with("accept:")).expect("an accept line").to_string();
@@ -2421,6 +2483,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let bytes = image_bytes(&image, &image, retry, PAGE_MAX).await.unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(bytes, b"PNG");
@@ -2449,6 +2512,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         // What the browser's 202 makes of the image is not the point here: the host is not taught by it.
         let _ = image_bytes(&image, &image, retry, PAGE_MAX).await;
@@ -2495,6 +2559,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let err = fetch_capped(&format!("{named}/x"), PAGE_MAX, retry, Instant::now()).await.err().expect("refused");
         assert_eq!(format!("{err:#}"), "not a public address", "{err:#}");
@@ -2523,6 +2588,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let err = fetch_capped(&format!("{base}/start"), PAGE_MAX, retry, Instant::now()).await.err().expect("refused");
         assert_eq!(format!("{err:#}"), "not a public address", "{err:#}");
@@ -2542,6 +2608,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         let private = Url::parse("http://127.0.0.2:1/robots.txt").unwrap();
         assert_eq!(fetch_small(&private, PAGE_MAX, WAIT, retry, Instant::now()).await, None);
@@ -2622,7 +2689,17 @@ mod tests {
 
     /// The retry of a run with `fallback` as its proxy, and the reach given.
     fn proxied<'a>(memo: &'a Memo, reach: &'a Reach, fallback: &'a Fallback) -> Retry<'a> {
-        Retry { on: true, memo, timing: false, reach, cookies: &NO_COOKIES, stealth: None, fallback, markdown: true }
+        Retry {
+            on: true,
+            memo,
+            timing: false,
+            reach,
+            cookies: &NO_COOKIES,
+            stealth: None,
+            fallback,
+            markdown: true,
+            rung: None,
+        }
     }
 
     /// The memo name of a test server's base address (its host and port).
@@ -3527,7 +3604,7 @@ mod tests {
 
     #[test]
     fn a_reset_is_decided_on_each_rung_as_a_403_is_and_a_404_is_on_none() {
-        let refusal = |cause| Refusal { cause, retry_after: None, via_proxy: false };
+        let refusal = |cause| Refusal { cause, retry_after: None, via_proxy: false, blocked: false };
         let reset = refusal(Cause::Reset(h2::Reason::INTERNAL_ERROR));
         assert!(reset.retried() && reset.switches_host() && reset.asked_of_sidecar());
         let forbidden = refusal(Cause::Status(StatusCode::FORBIDDEN));
@@ -3775,6 +3852,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         fetch_capped(url, PAGE_MAX, retry, Instant::now()).await
     }
@@ -3836,6 +3914,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         fetch(&format!("{base}/set"), retry).await.unwrap_or_else(|e| panic!("{e:#}"));
         match get_browser(&format!("{base}/browser"), PAGE_MAX, retry).await.unwrap_or_else(|e| panic!("{e:#}")) {
@@ -3877,6 +3956,7 @@ mod tests {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         };
         fetch(&format!("{base}/set"), retry).await.unwrap_or_else(|e| panic!("{e:#}"));
         for (url, expected) in [
@@ -4049,6 +4129,7 @@ pub(crate) mod test_server {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         }
     }
 
@@ -4064,6 +4145,7 @@ pub(crate) mod test_server {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         }
     }
 
@@ -4079,6 +4161,7 @@ pub(crate) mod test_server {
             stealth: None,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         }
     }
 

@@ -469,6 +469,7 @@ mod tests {
             stealth,
             fallback: &NO_FALLBACK,
             markdown: true,
+            rung: None,
         }
     }
 
@@ -510,6 +511,31 @@ mod tests {
         assert_eq!(header(&seen[0], "authorization").as_deref(), Some("Bearer s3cret-token"));
         let body: Value = serde_json::from_str(&seen[0].body).expect("a JSON request");
         assert_eq!(body["url"], url.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_page_the_impersonate_rung_reads_is_not_asked_of_the_sidecar() {
+        let (base, _) = serve_routed(|head| {
+            Some(if head.contains("Safari/") && !head.contains("Chrome/") {
+                reply(
+                    "200 OK",
+                    "Content-Type: text/html; charset=utf-8\r\n",
+                    format!("<html><body><p>{}</p></body></html>", "real content ".repeat(30)).as_bytes(),
+                )
+            } else {
+                reply("403 Forbidden", "", b"denied")
+            })
+        });
+        let (side, seen) = mock::serve(vec![(200, "", CONTENT)]);
+        let sidecar = sidecar_at(&side);
+        let memo = Memo::default();
+        let retry = Retry {
+            rung: Some(crate::impersonate::Rung { impersonate: true, preview: true, solver: None }),
+            ..retry_for(&memo, &PRIVATE, Some(&sidecar))
+        };
+        let page = fetch::fetch(&format!("{base}/precio"), retry).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(page.route, fetch::Route::Impersonate);
+        assert!(seen.lock().unwrap().is_empty(), "the rung answered before the sidecar was asked");
     }
 
     #[tokio::test]

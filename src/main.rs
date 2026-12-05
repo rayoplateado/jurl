@@ -3,7 +3,9 @@
 
 mod account;
 mod answer;
+mod block;
 mod blocks;
+mod challenge;
 mod cli;
 mod cloud;
 mod config;
@@ -17,6 +19,7 @@ mod follow;
 mod forms;
 mod frozen;
 mod hosts;
+mod impersonate;
 mod judge;
 mod langtag;
 mod lightpanda;
@@ -386,6 +389,7 @@ async fn read(
 /// note on stderr: the pages before it are judged as they are. A page that links no next page may name it in its data (see
 /// `extract::data_next`).
 async fn list_pages(args: &Args, cfg: &Config, start: url::Url, ex: Extracted, t: &mut Timer) -> Extracted {
+    let solver = challenge::Solver::new(cfg.get("JURL_LIGHTPANDA"));
     let retry = fetch::Retry::for_run(
         args.no_browser_retry,
         args.timing,
@@ -394,7 +398,8 @@ async fn list_pages(args: &Args, cfg: &Config, start: url::Url, ex: Extracted, t
         args.stealth.as_ref(),
         &args.fallback,
         !args.with_pages,
-    );
+    )
+    .with_solver(Some(&solver));
     let mut robots: HashMap<String, follow::Robots> = HashMap::new();
     // Under a --recipe a page is new by its rows, and its next page may be guessed (see `paging::guessed_next`), since many
     // lists' pages are only reached by their scripts: a guess that gives no row, or only rows already read, ends the list.
@@ -547,6 +552,7 @@ async fn load_page(
     // Numbered before anything waits, so the loads a `--follow` batch starts together are listed in the order they start.
     let number = args.pages_log.start();
     // A host switching to the browser client is said on stderr under -t, once, where the switch happens.
+    let solver = challenge::Solver::new(cfg.get("JURL_LIGHTPANDA"));
     let retry = fetch::Retry::for_run(
         args.no_browser_retry,
         args.timing,
@@ -555,7 +561,8 @@ async fn load_page(
         args.stealth.as_ref(),
         &args.fallback,
         !args.with_pages,
-    );
+    )
+    .with_solver(Some(&solver));
     let (page, served) = fetch_page(args, cfg, target, start, retry, t).await?;
     decide::USAGE.pages.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (page, served, mut ex) = read_page(args, cfg, retry, page, served, t).await?;

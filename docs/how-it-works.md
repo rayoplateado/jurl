@@ -36,6 +36,8 @@ Best in each row in bold. WebFetch hands the agent the fewest tokens because it 
 url ─▶ fetch (asks for markdown first) ─▶ split into blocks · links · images
           └─ empty JavaScript app or unfilled template? ─▶ render in Lightpanda
           └─ refused (202, 401, 403 or 429, or a stream reset) by the direct clients, or (401, 403 or 429) by its render, and JURL_FALLBACK_PROXY set? ─▶ read again through the proxy
+          └─ still refused? ─▶ Safari's fingerprint, with the challenge solved offline (impersonate)
+          └─ still refused? ─▶ as Slack's and iMessage's link previews (impersonate-preview)
           └─ still refused (202, 401, 403 or 429, or a stream reset), and JURL_STEALTH_URL set? ─▶ stealth sidecar
                           │
             one yes/no question per candidate

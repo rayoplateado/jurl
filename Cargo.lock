@@ -1362,6 +1362,7 @@ dependencies = [
  "icu_locale",
  "image",
  "language-tags",
+ "libc",
  "psl",
  "pulldown-cmark",
  "reqwest",
